@@ -11,6 +11,12 @@ class TripletLoss(BaseLoss):
 
     @gather_and_scale_wrapper
     def forward(self, embeddings, labels):
+        # === 0. 原始检查 ===
+        if torch.isnan(embeddings).any():
+            raise ValueError("❌ embeddings 中包含 NaN")
+        if torch.isinf(embeddings).any():
+            raise ValueError("❌ embeddings 中包含 Inf")
+
         # embeddings: [n, c, p], label: [n]
         embeddings = embeddings.permute(
             2, 0, 1).contiguous().float()  # [n, c, p] -> [p, n, c]
@@ -21,6 +27,8 @@ class TripletLoss(BaseLoss):
         ap_dist, an_dist = self.Convert2Triplets(labels, ref_label, dist)
         dist_diff = (ap_dist - an_dist).view(dist.size(0), -1)
         loss = F.relu(dist_diff + self.margin)
+        if torch.isnan(loss).any():
+            raise ValueError("❌ Triplet Loss 中存在 NaN")
 
         hard_loss = torch.max(loss, -1)[0]
         loss_avg, loss_num = self.AvgNonZeroReducer(loss)

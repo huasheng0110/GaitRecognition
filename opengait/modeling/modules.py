@@ -48,7 +48,64 @@ class HorizontalPoolingPyramid():
 #         output_size = x.size()
 #         return x.reshape(n, s, *output_size[1:]).transpose(1, 2).contiguous()
 
+# class SetBlockWrapper(nn.Module):
+#     def __init__(self, forward_block, is_3d=False):
+#         super(SetBlockWrapper, self).__init__()
+#         self.forward_block = forward_block
+#         self.is_3d = is_3d
+
+#     def forward(self, x, *args, **kwargs):
+#         """
+#         x: [B, C, T, H, W]
+#         - For 2D block: reshape to [B*T, C, H, W], run forward, reshape back
+#         - For 3D block: run directly
+#         """
+#         if self.is_3d:
+# #             print("特征图特征大小",x.shape)
+#             return self.forward_block(x, *args, **kwargs)
+#         else:
+#             B, C, T, H, W = x.shape
+#             print("out:",x.shape)
+#             x = x.transpose(1, 2).reshape(B * T, C, H, W)
+# #             print("x.transpose:",x.shape)
+#             x = self.forward_block(x, *args, **kwargs)
+# #             print("forward_block output shape:", x.shape)
+#             T_out = x.shape[0]//B
+#             C_out, H_out, W_out = x.shape[1:]
+# #             output_size = x.size()
+#             return x.reshape(B, T_out, C_out, H_out, W_out).transpose(1, 2).contiguous()
+
+# class SetBlockWrapper(nn.Module):
+#     def __init__(self, forward_block, is_3d=False):
+#         super(SetBlockWrapper, self).__init__()
+#         self.forward_block = forward_block
+#         self.is_3d = is_3d
+
+#     def forward(self, x, *args, **kwargs):
+#         """
+#         x: [B, C, T, H, W]
+#         - For 2D block: reshape to [B*T, C, H, W], run forward, reshape back
+#         - For 3D block: run directly
+#         """
+#         if self.is_3d:
+# #             print("特征图特征大小",x.shape)
+#             return self.forward_block(x, *args, **kwargs)
+#         else:
+#             B, C, T, H, W = x.shape
+#             x = x.transpose(1, 2).reshape(B * T, C, H, W)
+#             x = self.forward_block(x, *args, **kwargs)
+#             C_out, H_out, W_out = x.shape[1:]
+#             T_out = x.shape[0]//B
+#             return x.reshape(B, T_out, C_out, H_out, W_out).transpose(1, 2).contiguous()
+
+# ================== 兼容多个输出特征的SetBlockWrapper ================================
+
 class SetBlockWrapper(nn.Module):
+    """
+    适配 2D/3D Block 的包装器。
+    若 forward_block 返回多个张量 (tuple)，则逐个处理。
+    """
+
     def __init__(self, forward_block, is_3d=False):
         super(SetBlockWrapper, self).__init__()
         self.forward_block = forward_block
@@ -56,19 +113,43 @@ class SetBlockWrapper(nn.Module):
 
     def forward(self, x, *args, **kwargs):
         """
-        x: [B, C, T, H, W]
-        - For 2D block: reshape to [B*T, C, H, W], run forward, reshape back
-        - For 3D block: run directly
+        输入:
+            x: [B, C, T, H, W]
+        输出:
+            若 forward_block 返回多个特征，则对应返回 (a1, a2, s4)
+            否则返回单一张量。
         """
         if self.is_3d:
-#             print("特征图特征大小",x.shape)
-            return self.forward_block(x, *args, **kwargs)
+            # ✅ 3D 模型直接调用，不展开时序
+            out = self.forward_block(x, *args, **kwargs)
+
+            # 若主干输出多分支，直接返回 tuple
+            return out
         else:
+            # ✅ 对 2D Block 进行时间展开
             B, C, T, H, W = x.shape
             x = x.transpose(1, 2).reshape(B * T, C, H, W)
-            x = self.forward_block(x, *args, **kwargs)
-            C_out, H_out, W_out = x.shape[1:]
-            return x.reshape(B, T, C_out, H_out, W_out).transpose(1, 2).contiguous()
+
+            out = self.forward_block(x, *args, **kwargs)
+
+            # 兼容 forward 返回多个特征的情况
+            if isinstance(out, (tuple, list)):
+                results = []
+                for o in out:
+                    if not torch.is_tensor(o):
+                        raise TypeError(f"Invalid output type: {type(o)} (expected Tensor).")
+                    C_out, H_out, W_out = o.shape[1:]
+                    T_out = o.shape[0] // B
+                    o = o.reshape(B, T_out, C_out, H_out, W_out).transpose(1, 2).contiguous()
+                    results.append(o)
+                return tuple(results)
+            else:
+                # 单一输出
+                C_out, H_out, W_out = out.shape[1:]
+                T_out = out.shape[0] // B
+                out = out.reshape(B, T_out, C_out, H_out, W_out).transpose(1, 2).contiguous()
+                return out
+
 
 
 class PackSequenceWrapper(nn.Module):
@@ -890,15 +971,34 @@ class BasicBlock3D(nn.Module):
     用于时间维度上的卷积DynamicFeatureBranch，
     用于时间卷积后与原图像的融合FeatureFusion
 """
+# def pairwise_temporal_diff(x):
+#     # x: [B, C, T, H, W]
+#     B, C, T, H, W = x.shape
+#     if T % 2 != 0:
+#         x = x[:, :, :-1, :, :]  # truncate last frame to make T even
+#         T = T - 1
+#     x1 = x[:, :, 0::2, :, :]
+#     x2 = x[:, :, 1::2, :, :]
+#     return x2 - x1  # [B, C, T//2, H, W]
+
 def pairwise_temporal_diff(x):
     # x: [B, C, T, H, W]
     B, C, T, H, W = x.shape
+
+    # 如果时间维度太小，不进行差分，直接返回原始 x
+    if T < 2:
+        print(f"[INFO] T={T} is too small, skipping temporal diff.")
+        return x
+
+    # 若为奇数帧，去掉最后一帧
     if T % 2 != 0:
-        x = x[:, :, :-1, :, :]  # truncate last frame to make T even
+        x = x[:, :, :-1, :, :]
         T = T - 1
+
     x1 = x[:, :, 0::2, :, :]
     x2 = x[:, :, 1::2, :, :]
     return x2 - x1  # [B, C, T//2, H, W]
+
 
 
 class DynamicFeatureBranch(nn.Module):
@@ -957,27 +1057,6 @@ class ProgressiveFusionBranch(nn.Module):
 
 
 
-# class FeatureFusion(nn.Module):
-#     def __init__(self, in_channels, out_channels):
-#         super().__init__()
-#         self.fuse = nn.Conv3d(in_channels, out_channels, kernel_size=1, stride=1, padding=0)
-#         self.bn = nn.BatchNorm3d(out_channels)
-#         self.relu = nn.ReLU(inplace=True)
-
-#     def forward(self, x_main, x_dyn):
-#         # 对齐时间维（T），以便拼接
-#         T_main = x_main.shape[2]
-#         T_dyn = x_dyn.shape[2]
-
-#         if T_main > T_dyn:
-#             x_main = x_main[:, :, :T_dyn, :, :]  # 裁剪主干 T
-#         elif T_main < T_dyn:
-#             x_dyn = x_dyn[:, :, :T_main, :, :]  # 裁剪分支 T
-
-#         x = torch.cat([x_main, x_dyn], dim=1)  # [B, C1+C2, T, H, W]
-#         x = self.relu(self.bn(self.fuse(x)))
-# #         print('特征融合后的特征大小：',x.shape)
-#         return x
 
 class FeatureFusion(nn.Module):
     def __init__(self, in1, in2, out):
@@ -994,3 +1073,504 @@ class FeatureFusion(nn.Module):
             x2 = x2[:, :, :T1]
         x = torch.cat([x1, x2], dim=1)
         return self.relu(self.bn(self.fuse(x)))
+
+    
+"""
+更轻量的融合模块：FusionModule
+"""
+class FusionModule(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        self.conv = nn.Conv3d(channels * 2, channels, kernel_size=1)
+
+    def forward(self, x1, x2):
+        # 自动裁剪时间维度 T 对齐
+        T1, T2 = x1.shape[2], x2.shape[2]
+        if T1 > T2:
+            x1 = x1[:, :, :T2]
+        elif T2 > T1:
+            x2 = x2[:, :, :T1]
+        
+        x = torch.cat([x1, x2], dim=1)
+#         print("x.shape:",x.shape)
+        return self.conv(x)
+
+"""
+新重构分支模块
+"""
+class ProgressiveFusionBranch(nn.Module):
+    def __init__(self, conv2, conv3, conv4, fuse2, fuse3, fuse4, layer3, layer4):
+        super().__init__()
+        self.conv2 = conv2
+        self.conv3 = conv3
+        self.conv4 = conv4
+        self.fuse2 = fuse2
+        self.fuse3 = fuse3
+        self.fuse4 = fuse4
+        self.layer3 = layer3
+        self.layer4 = layer4
+
+    def forward(self, x1, x2):
+        d2 = pairwise_temporal_diff(x1)
+        d2_out = self.conv2(d2)
+        fused2 = self.fuse2(d2_out, x2)
+
+        x3_main = self.layer3(fused2)
+        x2_diff = pairwise_temporal_diff(x2)
+        d2_out_diff = pairwise_temporal_diff(d2_out)
+#         print("x2_diff:",x2_diff.shape)
+#         print("d2_out_diff:",d2_out_diff.shape)
+        d3 = self.fuse2(pairwise_temporal_diff(x2), pairwise_temporal_diff(d2_out))
+        d3_out = self.conv3(d3)
+#         print("x3_main:",x3_main.shape)
+#         print("d3_out:",d3_out.shape)
+        x3_out = self.fuse3(x3_main, d3_out)
+
+        x4_main = self.layer4(x3_out)
+        d4 = torch.cat([pairwise_temporal_diff(x3_out), pairwise_temporal_diff(d3_out)], dim=2)
+        d4_out = self.conv4(d4)
+        x4_out = self.fuse4(x4_main, d4_out)
+
+        return fused2,x3_out,x4_out
+
+"""
+多尺度融合模块
+"""
+
+class MultiScaleTemporalFusion(nn.Module):
+    def __init__(self):
+        super(MultiScaleTemporalFusion, self).__init__()  # 修改为正确的类名
+        
+        # 用1x1卷积对齐通道数为512
+        self.e1_proj = nn.Sequential(
+            nn.Conv2d(128, 512, kernel_size=1),
+            nn.BatchNorm2d(512),
+            nn.ReLU(inplace=True)
+        )
+        self.e2_proj = nn.Sequential(
+            nn.Conv2d(256, 512, kernel_size=1),
+            nn.BatchNorm2d(512),
+            nn.ReLU(inplace=True)
+        )
+        self.x_dyn_proj = nn.Identity()  # x_dyn 已是512通道，无需投影
+
+        # 下采样e1的空间分辨率从(32, 22) -> (16, 11)
+        self.downsample_e1 = nn.AdaptiveAvgPool2d((16, 11))
+        self.fusion_conv = nn.Conv2d(
+            in_channels=512*3,   # 你拼接后的通道数
+            out_channels=512,    # 输出的目标通道数，通常回到原始通道数
+            kernel_size=1,
+            stride=1,
+            padding=0
+        )
+
+    def forward(self, e1, e2, x_dyn):
+        # squeeze temporal 维度，去掉第2维（size=1）
+        e1 = e1.squeeze(2)  # [B, 128, 32, 22]
+        e2 = e2.squeeze(2)  # [B, 256, 16, 11]
+        x_dyn = x_dyn.mean(2)  # [B, 512, 16, 11] -> 对时间维求均值
+
+        # 对通道维度进行对齐
+        e1 = self.e1_proj(e1)  # [B, 512, 32, 22]
+#         print(f"After e1 dtype: {e1.dtype}")  
+        e2 = self.e2_proj(e2)  # [B, 512, 16, 11]
+
+        # 将 e1 的空间维度对齐为(16, 11)，其余特征尺寸已经匹配
+        e1 = self.downsample_e1(e1)  # [B, 512, 16, 11]
+#         print(f"After downsample dtype: {e1.dtype}")  
+        # e2 和 x_dyn 本身已经是 [B, 512, 16, 11]，无需修改
+
+        # 特征融合：将三个特征在通道维度上拼接
+        fused_feat = torch.cat([e1, e2, x_dyn], dim=1)  # [B, 512*3, 16, 11]
+        # 使用 1x1 卷积将通道数从 1536 压缩到 512
+        conv_layer = nn.Conv2d(in_channels=1536, out_channels=512, kernel_size=1)
+        fused_feat = self.fusion_conv(fused_feat)  # [32, 512, 16, 11]
+#         print(f"After conv_layer dtype: {fused_feat.dtype}")  
+        fused_feat = fused_feat.unsqueeze(2)  # [32, 512, 1, 16, 11]
+        return fused_feat
+
+    
+# ===================================ResNet9_2D=============================================
+
+"""
+时间下采样卷积层
+"""
+class TemporalDownsample(nn.Module):
+    def __init__(self, in_channels):
+        super().__init__()
+        self.temporal_conv = nn.Conv1d(in_channels, in_channels, kernel_size=2, stride=2, groups=in_channels)
+
+    def forward(self, x):  # x: [B_T, C, W, H]
+        B = 64 #batchsize改变了
+        B_T, C, W, H = x.shape
+        T = B_T//B
+        x = x.contiguous().view(B, T, *x.shape[1:]).permute(0, 2, 1, 3, 4)
+        x = x.view(B, C, T, -1).permute(0,3,1,2)                 # [B, C, T, H*W]-->[B,HW,C,T]
+        x = x.reshape(-1, C, T)              # [B * HW, C, T] → 可以输入 Conv1d
+        x = self.temporal_conv(x)                  # [BH*W, C, T//2 ]
+        T_down = x.shape[2]
+        x = x.view(B, C, T_down, W, H)
+        x = x.reshape(-1,C,W,H)   # [B_T//2, C, H, W]
+        return x
+    
+
+# === 动态特征提取模块 ===
+class DynamicFeatureModule(nn.Module):
+    def __init__(self, conv_module):
+        super().__init__()
+        self.conv = conv_module  # 直接使用主干中的 conv
+        out_channels = conv_module.out_channels #自动获取卷积输出通道
+        self.bn = nn.BatchNorm2d(out_channels)
+        self.act = nn.ReLU(inplace=True)
+    def forward(self, x):
+        # 将[B_T,C,W,H]-->[B,C,T,W.H]
+#         if torch.isinf(x).any():
+#             print("❌ inf detected in x before fusion_conv")
+#         if torch.isnan(x).any():
+#             print("❌ nan detected in x before fusion_conv")
+#         print("conv input range:", x.min().item(), x.max().item()) #卷积前的输入范围
+
+        x = self.conv(x)
+#         print("conv output range:", x.min().item(), x.max().item()) #卷积后的输出范围
+        x = self.bn(x)
+        x = self.act(x)
+#         if torch.isinf(x).any():
+#             print("❌ inf detected in x after fusion_conv")
+#         if torch.isnan(x).any():
+#             print("❌ nan detected in x after fusion_conv")
+        B = 64  #batchsize改变了
+        T = x.shape[0]//B
+        x = x.contiguous().view(B, T, *x.shape[1:]).permute(0, 2, 1, 3, 4)
+        # 差分前做归一化
+#         x = x / (x.abs().max() + 1e-6)   # 按 batch 缩放到 [-1,1]
+
+        x = pairwise_temporal_diff(x).permute(0, 2, 1, 3, 4)  # → T // 2
+#         print("x的特征维度",x.shape)
+        return x
+
+
+
+    
+# === 时间插入融合模块  A1 ===
+# class TemporalInsertFusionA1(nn.Module):
+#     def __init__(self, channels):
+#         super().__init__()
+#         self.fusion_conv = nn.Conv3d(3, 2, kernel_size=(3, 1, 1), padding=(1, 0, 0))
+
+#     def forward(self, s_feat, d_feat):  # [B_T,C,H,W] & [B,T/2,C,H,W]
+#         B = 128
+#         T = s_feat.shape[0]//B
+#         assert T % 2 == 0, f"T must be even, but got T={T}"
+#         C = s_feat.shape[1]
+#         H = s_feat.shape[2]
+#         W = s_feat.shape[3]
+#         s_feat = s_feat.view(B, T, *s_feat.shape[1:]) # 将[B_T,C,H,W]转为[B,T,C,H,W] 
+#         T_half = d_feat.shape[1]
+#         if T_half * 2 != T:
+#             raise ValueError(f"Mismatch: expected T={2*T_half}, but got {T}")
+#         s_feat = s_feat.view(B, T_half, 2, C, H, W)
+#         # 检查数据有效性
+#         if not torch.isfinite(s_feat).all():
+#             print("⚠️ s_feat 中含有 nan 或 inf")
+#         if not torch.isfinite(d_feat).all():
+#             print("⚠️ d_feat 中含有 nan 或 inf")
+#         d_feat = d_feat.unsqueeze(2)  # [B, T/2, 1, C, H, W]
+#         x = torch.cat([s_feat[:, :, 0:1], d_feat, s_feat[:, :, 1:2]], dim=2)
+#         x = x.view(B * T_half, 3, C, H, W)
+#         if not torch.isfinite(x).all():
+#             print("⚠️ fusion_conv 前 x 中含有 nan 或 inf")
+
+#         x = self.fusion_conv(x)  # [B*T/2, 2, C, H, W]
+#         if torch.isinf(x).any():
+#             print("❌ inf detected in x after fusion_conv")
+#         if torch.isnan(x).any():
+#             print("❌ nan detected in x after fusion_conv")
+#         x = x.view(B, T, C, H, W)
+#         return x
+
+class TemporalInsertFusionA1(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        self.fusion_conv = nn.Conv3d(3, 2, kernel_size=(3, 1, 1), padding=(1, 0, 0))
+
+        # 权重初始化，防止权重初始过大导致inf
+        nn.init.kaiming_normal_(self.fusion_conv.weight, mode='fan_out', nonlinearity='relu')
+        if self.fusion_conv.bias is not None:
+            nn.init.constant_(self.fusion_conv.bias, 0)
+
+    def forward(self, s_feat, d_feat):  # [B_T,C,H,W] & [B,T/2,C,H,W]
+        B = 64  #batchsize改变了
+        T = s_feat.shape[0] // B
+        assert T % 2 == 0, f"T must be even, but got T={T}"
+        C, H, W = s_feat.shape[1:]
+
+        s_feat = s_feat.view(B, T, C, H, W)
+        T_half = d_feat.shape[1]
+        if T_half * 2 != T:
+            raise ValueError(f"Mismatch: expected T={2*T_half}, but got {T}")
+
+        s_feat = s_feat.view(B, T_half, 2, C, H, W)
+
+        # 训练中限制 fusion_conv 参数范围，防止数值爆炸
+        with torch.no_grad():
+            for name, param in self.fusion_conv.named_parameters():
+                param.clamp_(-1e3, 1e3)
+
+#         # 检查输入合法性
+#         if not torch.isfinite(s_feat).all():
+#             print("⚠️ s_feat 中含有 nan 或 inf")
+#         if not torch.isfinite(d_feat).all():
+#             print("⚠️ d_feat 中含有 nan 或 inf")
+
+        d_feat = d_feat.unsqueeze(2)  # [B, T/2, 1, C, H, W]
+        x = torch.cat([s_feat[:, :, 0:1], d_feat, s_feat[:, :, 1:2]], dim=2)  # [B, T/2, 3, C, H, W]
+        x = x.view(B * T_half, 3, C, H, W)
+
+        # 检查卷积前输入
+        if not torch.isfinite(x).all():
+            print("⚠️ fusion_conv 前 x 中含有 nan 或 inf")
+
+        x = self.fusion_conv(x)
+
+        # 处理 inf/nan，防止传播错误
+        if not torch.isfinite(x).all():
+            print("❌ inf/nan detected in x after fusion_conv")
+            x = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
+
+        x = x.view(B, T, C, H, W)
+        return x
+    
+
+# === 时间插入融合模块  A2 ===
+# 输入为s3[B*T//2,4C,W/4,H/4],将其还原为[B,T/2,4C,W/4,H/4],d2[B,T//2,4C,W/4,H/4],输出为a2[B,T/2,4C,W/4,H/4]
+class TemporalInsertFusionA2(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        # 输入通道 = s3(4C) + d2(4C) = 8C，输出回 4C
+        self.fusion_conv = nn.Conv3d(8 * channels // 4, 4 * channels // 4, kernel_size=1)
+
+    def forward(self, s3, d2):
+        # s3: [B*T/2, 4C, W/4,H/4]
+        # d2: [B, T/2, 4C,W/4,H/4]
+        B,T_half,C,W,H = d2.shape
+#         print("d2.shape:",d2.shape)
+        # reshape s3 -> [B, T/2, C, W, H]
+#         print("s3.shape:",s3.shape)
+        s3 = s3.view(B, T_half, C, W,H)
+
+        # concat along channel -> [B, T/2, 2C,  W, H]
+        x = torch.cat([s3, d2], dim=2)
+
+        # reshape for Conv3D: [B, 2C, T/2,  W, H]
+        x = x.permute(0, 2, 1, 3, 4).contiguous()
+
+        # apply 1x1 conv to fuse
+        x = self.fusion_conv(x)  # → [B, C, T/2,  W, H]
+
+        # restore to [B, T/2, C, W, H]
+        x = x.permute(0, 2, 1, 3, 4).contiguous()
+        return x
+
+# === 时间插入融合模块  A3 ===
+# 输入为s4[B*T//2,8C,W/4,H/4],将其还原为[B,T/2,8C,W/4,H/4],d2[B,T/4,8C,W/4,H/4],输出为a2[B,T/2,8C,W/4,H/4]
+# class TemporalInsertFusionA3(nn.Module):
+#     def __init__(self, channels):
+#         super().__init__()
+#         # 输入通道 = s4(8C) + d3(8C) = 16C，输出回 8C
+#         self.fusion_conv = nn.Conv3d(2 * channels, channels, kernel_size=1)
+
+#     def forward(self, s4, d3):
+#         # s4: [B*T//2, 8C, H, W]
+#         # d3: [B, T/4, 8C, H, W]
+#         B = d3.shape[0]
+#         C = s4.shape[1]
+#         H, W = s4.shape[2], s4.shape[3]
+#         T_half = s4.shape[0] // d3.shape[0]
+#         T_quarter = d3.shape[1]
+
+#         # reshape s4 → [B, T/2, C, H, W]
+#         s4 = s4.view(B, T_half, C, H, W)
+
+#         # upsample d3 → [B, T/2, C, H, W] if needed   插值（上采样补全）
+#         if T_half != T_quarter:
+#             d3 = d3.view(-1, d3.shape[2], d3.shape[1]) # → [B*H*W, C, T/4]
+#             d3 = F.interpolate(d3, size=T_half, mode='linear', align_corners=False)
+#             d3 = d3.view(B, H, W, C, T_half).permute(0, 4, 3, 1, 2).contiguous() # → [B, T/2,C,  H, W]
+# #             d3 = F.interpolate(d3.permute(0,2,1,3,4), size=T_half, mode='linear', align_corners=False)
+# #             d3 = d3.permute(0,2,1,3,4).contiguous()
+
+#         # concat: [B, T/2, 2C, H, W]
+#         x = torch.cat([s4, d3], dim=2)
+
+#         # apply conv3d
+#         x = x.permute(0,2,1,3,4).contiguous()  # [B, 2C, T/2, H, W]
+#         x = self.fusion_conv(x)                # [B, C, T/2, H, W]
+#         x = x.permute(0,2,1,3,4).contiguous()  # [B, T/2, C, H, W]
+#         return x
+class TemporalAlignConv3D(nn.Module):
+    def __init__(self, in_channels, out_channels, scale_factor=2):
+        super().__init__()
+        self.scale_factor = scale_factor
+        self.conv = nn.Conv3d(
+            in_channels,
+            out_channels,
+            kernel_size=(3, 1, 1),
+            stride=(1, 1, 1),
+            padding=(1, 0, 0)
+        )
+
+    def forward(self, x):  # x: [B, T_in, C, H, W]
+        B, T, C, H, W = x.shape
+        x = x.permute(0, 2, 1, 3, 4)  # → [B, C, T, H, W]
+        x = self.conv(x)              # [B, C, T, H, W]
+        x = F.interpolate(x, scale_factor=(self.scale_factor, 1, 1), mode='trilinear', align_corners=False)
+        x = x.permute(0, 2, 1, 3, 4)  # → [B, T_out, C, H, W]
+        return x
+
+def temporal_pad_repeat(d3, T_target):
+    """
+    d3: Tensor [B, T_d3, C, H, W]
+    T_target: int
+    Return: d3 padded to T_target along time dim
+    """
+    B, T_d3, C, H, W = d3.shape
+    if T_d3 == T_target:
+        return d3
+    elif T_d3 > T_target:
+        return d3[:, :T_target]  # 裁剪
+    else:
+        repeat_times = (T_target + T_d3 - 1) // T_d3  # 向上取整
+        d3_repeated = d3.repeat(1, repeat_times, 1, 1, 1)  # [B, T_d3*repeat, C, H, W]
+        return d3_repeated[:, :T_target]  # 取前 T_target 帧
+
+    
+class TemporalInsertFusionA3(nn.Module):
+    def __init__(self, in_channels_a2, in_channels_s4, out_channels):
+        """
+        A3模块：融合 a2[B_T//2,4C,H,W] 和 s4[B_T//2,8C,H,W]，
+        输出 [B_T//2,8C,H,W]
+        Args:
+            in_channels_a2: a2 的输入通道（例如 4C）
+            in_channels_s4: s4 的输入通道（例如 8C）
+            out_channels: 输出通道（例如 8C）
+        """
+        super().__init__()
+        self.in_channels_a2 = in_channels_a2
+        self.in_channels_s4 = in_channels_s4
+        self.out_channels = out_channels
+
+        # 融合卷积，concat 后通道变为 (in_channels_a2 + in_channels_s4)
+        self.fusion_conv = nn.Sequential(
+            nn.Conv2d(in_channels_a2 + in_channels_s4, out_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, s4, a2):
+        """
+        s4: [B_T//2, 8C, H, W]
+        a2: [B_T//2, 4C, H, W]
+        return: [B_T//2, 8C, H, W]
+        """
+        # 确认空间维度一致
+        if s4.shape[2:] != a2.shape[2:]:
+            raise ValueError(f"Spatial size mismatch: s4={s4.shape}, a2={a2.shape}")
+
+        # 拼接特征
+        x = torch.cat([s4, a2], dim=1)  # [B_T//2, 12C, H, W]
+        x = self.fusion_conv(x)         # [B_T//2, 8C, H, W]
+        return x
+    
+# class TemporalInsertFusionA3(nn.Module):
+#     def __init__(self, channels):
+#         super().__init__()
+# #         # 先将 d3 从 T/4 提升到 T/2：使用可学习的 conv3d + 上采样
+# #         self.temporal_align = TemporalAlignConv3D(
+# #             in_channels=channels,
+# #             out_channels=channels,
+# #             scale_factor=2  # T/4 → T/2
+# #         )
+#         self.fusion_conv = nn.Conv3d(2 * channels, channels, kernel_size=1)
+
+#     def forward(self, s4, a2):
+#         B = d3.shape[0]
+#         C = s4.shape[1]
+#         H, W = s4.shape[2], s4.shape[3]
+#         T_half = s4.shape[0] // B
+#         T_quarter = d3.shape[1]
+
+#         # reshape s4 → [B, T/2, C, H, W]
+#         s4 = s4.view(B, T_half, C, H, W)
+#         print("s4的特征维度:",s4.shape)
+#         print("d3的特征维度:",d3.shape)
+#         # d3: [B, T/4, C, H, W] → align 到 T/2
+#         if T_half != T_quarter:
+#             d3 = self.temporal_align(d3)  # → [B, T/2, C, H, W]
+
+#         # concat + fusion
+#         x = torch.cat([s4, d3], dim=2)                        # [B, T/2, 2C, H, W]
+#         x = x.permute(0, 2, 1, 3, 4).contiguous()             # [B, 2C, T/2, H, W]
+#         x = self.fusion_conv(x)                               # [B, C, T/2, H, W]
+#         x = x.permute(0, 2, 1, 3, 4).contiguous()             # [B, T/2, C, H, W]
+#         return x
+#     def forward(self, s4, d3):
+#         B = d3.shape[0]
+#         C = s4.shape[1]
+#         H, W = s4.shape[2], s4.shape[3]
+#         T_half = s4.shape[0] // B
+#         T_quarter = d3.shape[1]
+
+#         s4 = s4.view(B, T_half, C, H, W)
+# #         if not torch.isfinite(d3).all():
+# #             print("⚠️ d3补帧前中含有 nan 或 inf")
+#         # 用循环补齐 d3
+#         d3 = temporal_pad_repeat(d3, T_half)  # [B, T_half, C, H, W]
+#         print("d3的特征维度:",d3.shape)
+# #         if not torch.isfinite(d3).all():
+# #             print("⚠️ d3 中含有 nan 或 inf")
+
+#         x = torch.cat([s4, d3], dim=2)  # [B, T/2, 2C, H, W]
+#         x = x.permute(0, 2, 1, 3, 4).contiguous()
+#         if not torch.isfinite(x).all():
+#             print("⚠️ fusion_conv 前 x 中含有 nan 或 inf")
+
+#         x = self.fusion_conv(x)
+#         if torch.isinf(x).any():
+#             print("❌ inf detected in x after fusion_conv")
+#         if torch.isnan(x).any():
+#             print("❌ nan detected in x after fusion_conv")
+#         x = x.permute(0, 2, 1, 3, 4).contiguous()
+#         return x
+
+class ResidualFusion(nn.Module):
+    def __init__(self, channels):
+        super(ResidualFusion, self).__init__()
+        self.channels = channels
+        
+        # 融合卷积
+        self.fusion_conv = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, 3, 1, 1),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels, channels, 3, 1, 1),
+            nn.BatchNorm2d(channels)
+        )
+        
+        self.relu = nn.ReLU(inplace=True)
+        
+    def forward(self, s3, a2):
+        """
+        s3: [B*T//2, 4C, W/4, H/4]
+        a2: [B*T//2, 4C, W/4, H/4]
+        返回: [B*T//2, 4C, W/4, H/4]
+        """
+        # 拼接特征
+        cat_features = torch.cat([s3, a2], dim=1)  # [B*T//2, 8C, W/4, H/4]
+        
+        # 融合特征
+        fused_features = self.fusion_conv(cat_features)
+        
+        # 残差连接
+        fused_s3 = self.relu(fused_features + s3)
+        
+        return fused_s3
