@@ -3,7 +3,7 @@ from torch.nn import functional as F
 import torch.nn as nn
 from torchvision.models.resnet import BasicBlock, Bottleneck, ResNet
 from ..modules import BasicConv2d
-from ..modules import (DynamicFeatureBranch, FeatureFusion,ProgressiveFusionBranch, FusionModule,MultiScaleTemporalFusion,PackSequenceWrapper,TemporalDownsample,DynamicFeatureModule,TemporalInsertFusionA1,
+from ..modules import (DynamicFeatureBranch, FeatureFusion,ProgressiveFusionBranch, FusionModule,PyramidFeatureFusion,PackSequenceWrapper,TemporalDownsample,DynamicFeatureModule,TemporalInsertFusionA1,
 TemporalInsertFusionA2,TemporalInsertFusionA3,ResidualFusion)
 from ..BasicBlock3D import BasicBlock3D
 from ..BasicBlockP3D import BasicBlockP3D
@@ -441,6 +441,9 @@ class ResNet9_2D(ResNet):
         self.dfm2 = DynamicFeatureModule(self.layer3[0].conv1)
 #         self.dfm3 = DynamicFeatureModule(self.layer4[0].conv1)
 
+        # 金字塔融合模块
+#         self.fusion = PyramidFeatureFusion(channels[1],channels[1],channels[3],channels[3])
+
         # 放在 ResNet9_P3D.__init__ 中
         self.TP = PackSequenceWrapper(lambda x, **kwargs: torch.max(x, **kwargs)[0])
 
@@ -461,52 +464,32 @@ class ResNet9_2D(ResNet):
         s1 = self.layer1(x)  #s1
         s2 = self.layer2(s1) #s2
         d1 = self.dfm1(s1)   # [B_T,2C,W,H]--> [B,T/2,2C,W/2,H/2]
-#         if torch.isnan(d1).any():
-#             print("⚠️ d1 中含有 NaN")
-#             raise ValueError("NaN detected in feature map")
-#         if torch.isinf(d1).any():
-#             print("⚠️ d1 中含有 inf")
-#             raise ValueError("inf detected in feature map")
+# 
         a1 = self.A1(s2,d1) # [B,T,2C,W,H]
 #         e1 = self.TP(a1, seqL, options={"dim": 1, "keepdim": True})
-        a1 = a1.reshape(-1,*a1.shape[2:])
-# #         print("a1:",a1.shape)
-#         if torch.isnan(a1).any():
-#             print("⚠️ a1 中含有 NaN")
-#             raise ValueError("NaN detected in feature map")
-#         if torch.isinf(a1).any():
-#             print("⚠️ a1 中含有 inf")
-#             raise ValueError("inf detected in feature map")
+        a1 = a1.reshape(-1,*a1.shape[2:]) #[B_T,2C,W,H]
+# #       
         s3 = self.layer3(s2) # [B_T,4C,W/4,H/4]
         s3 = self.TD(s3)    # [B_T//2, C, H, W]
         d2 = self.dfm2(a1) #[B,T/2,4C,W/4,H/4]
         
         a2 = self.A2(s3,d2) # [B,T/2,4C,W/4,H/4]
 #         e2 = self.TP(a2, seqL, options={"dim": 1, "keepdim": True})   
-        a2 = a2.reshape(-1,*a2.shape[2:])
+        a2 = a2.reshape(-1,*a2.shape[2:]) #[B_T/2,2C,W,H]
         
         # 融合 s3 和 a2
         s3 = self.s3_a2_fusion(s3, a2)  # 新的s3 [B*T//2,4C,W/4,H/4]
 #         print("a2:",a2.shape)
-#         if torch.isnan(a2).any():
-#             print("⚠️ a2 中含有 NaN")
-#             raise ValueError("NaN detected in feature map")
-#         if torch.isinf(a2).any():
-#             print("⚠️ a2 中含有 inf")
-#             raise ValueError("inf detected in feature map")
+
         
         s4 = self.layer4(s3)  # [B_T/2,8C,W/4,H/4]
+        
+        # 金字塔融合思想
+#         s4 = self.fusion(a1,a2,s4)
+
+
 #         d3 = self.dfm3(a2)  # [B,T/4,8C,W/4,H/4]
-#         if torch.isinf(d3).any():
-#             print("⚠️ d3 中含有 inf")
-#             raise ValueError("inf detected in feature map")
-#         a3 = self.A3(s4,a2) # [B_T//2,8C,W/4,H/4]
-#         if torch.isnan(a3).any():
-#             print("⚠️ a3 中含有 NaN")
-#             raise ValueError("NaN detected in feature map")
-#         if torch.isinf(a3).any():
-#             print("⚠️ a3 中含有 inf")
-#             raise ValueError("inf detected in feature map")
+
 #         print("a3的特征维度：",a3.shape)
 #         print("s4的特征维度：",s4.shape)
 #         print("e1特征维度大小：",e1.shape) #[128, 1, 128, 32, 22]
